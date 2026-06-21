@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <errno.h>
 
 #include <gst/gst.h>
@@ -512,6 +513,53 @@ static bool alloc_output_buffer(int idx) {
     return true;
 }
 
+// Full-canvas-sized NV12 dma-buf pre-filled with black, used by
+// PipCompositor to clear stale pixels (letterbox bars etc.) every tick —
+// see pip_compositor.h for why this goes through a real DRM dumb buffer
+// rather than RGA's imfill() or a plain malloc()'d virtual-address buffer
+// (both failed at the driver level on this device). Sized to match the
+// canvas exactly (not a small tile stretched up) because RGA's scaler has
+// a limited max scale-factor per pass — stretching e.g. 16x16 to 2560x1440
+// (~160x) silently fails library-side before even reaching the kernel.
+static bool alloc_black_buffer(PipCompositor::NV12Source &out) {
+    const uint32_t dim_w = g_out_w, dim_h = g_out_h;
+    struct drm_mode_create_dumb dmcd;
+    memset(&dmcd, 0, sizeof(dmcd));
+    dmcd.bpp = 8;
+    dmcd.width = dim_w;
+    dmcd.height = dim_h * 2;
+    int ret;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dmcd); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_black_buffer: CREATE_DUMB failed\n"); return false; }
+
+    struct drm_mode_map_dumb dmmd;
+    memset(&dmmd, 0, sizeof(dmmd));
+    dmmd.handle = dmcd.handle;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &dmmd); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_black_buffer: MAP_DUMB failed\n"); return false; }
+    void *map = mmap(nullptr, dmcd.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, dmmd.offset);
+    if (map == MAP_FAILED) { fprintf(stderr, "alloc_black_buffer: mmap failed\n"); return false; }
+    memset(map, 0, dmcd.pitch * dim_h);                                          // Y=0 -> black
+    memset((uint8_t *)map + dmcd.pitch * dim_h, 128, dmcd.pitch * dim_h / 2);    // U=V=128 -> neutral chroma
+    munmap(map, dmcd.size);
+
+    struct drm_prime_handle dph;
+    memset(&dph, 0, sizeof(dph));
+    dph.handle = dmcd.handle;
+    dph.fd = -1;
+    dph.flags = DRM_RDWR;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &dph); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_black_buffer: PRIME_HANDLE_TO_FD failed\n"); return false; }
+
+    out.fd = dph.fd;
+    out.w = dim_w; out.h = dim_h;
+    out.hor_stride = dmcd.pitch; out.ver_stride = dim_h;
+    return true;
+}
+
 // ── Display/composite thread — runs on a fixed tick (not signaled by any
 //    one stream's decode thread, since main+PIPs can be different streams
 //    with different frame rates). Every tick: compose main(active) + all
@@ -675,7 +723,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "failed to allocate compositor output buffers\n");
         return -1;
     }
-    if (!g_compositor.init(g_out_w, g_out_h)) {
+    PipCompositor::NV12Source black_src;
+    if (!alloc_black_buffer(black_src)) {
+        fprintf(stderr, "failed to allocate black clear buffer\n");
+        return -1;
+    }
+    if (!g_compositor.init(g_out_w, g_out_h, black_src)) {
         fprintf(stderr, "PipCompositor init failed\n");
         return -1;
     }

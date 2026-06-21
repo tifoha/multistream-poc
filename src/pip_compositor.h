@@ -20,9 +20,6 @@
 
 class PipCompositor {
 public:
-    bool init(uint32_t out_w, uint32_t out_h);
-    bool ready() const { return ready_; }
-
     struct NV12Source {
         int fd;
         uint32_t w, h, hor_stride, ver_stride;
@@ -31,6 +28,18 @@ public:
         NV12Source src;
         int quadrant; // 0=TL, 1=TR, 2=BL, 3=BR
     };
+
+    // black: a small caller-owned NV12 dma-buf pre-filled with black,
+    // stretched to clear the canvas each tick before drawing — clears stale
+    // pixels from a previous frame in any area the (possibly letterboxed)
+    // main image doesn't cover. Allocated the same way (DRM dumb buffer) as
+    // every other buffer in this app — RGA's imfill() and
+    // wrapbuffer_virtualaddr_t both hit driver-level mapping failures on
+    // this device; plain fd-based wrapbuffer_fd_t + improcess is the one
+    // path proven reliable here, so the clear uses that too instead of a
+    // different mechanism.
+    bool init(uint32_t out_w, uint32_t out_h, const NV12Source& black);
+    bool ready() const { return ready_; }
 
     // Draws `main` full-screen, then each entry in `pips` scaled to
     // out_w/8 x out_h/8, centered in its quadrant, on top, directly into
@@ -42,4 +51,5 @@ public:
 private:
     uint32_t width_{0}, height_{0};
     bool ready_{false};
+    NV12Source black_{};
 };
