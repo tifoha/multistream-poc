@@ -34,8 +34,13 @@ static bool blit(const PipCompositor::NV12Source& src, im_rect drect, rga_buffer
     im_rect srect = {0, 0, (int)src.w, (int)src.h};
     rga_buffer_t empty{};
     im_rect empty_rect{};
-    IM_STATUS st = improcess(src_rga, dst, empty, srect, drect, empty_rect,
-                              -1, nullptr, nullptr, 0);
+    // Plain 7-arg form deliberately, not the fence-capable overload: it's
+    // the one signature present on every librga build we've hit so far
+    // (older librga on RK3566 boards only declares this one), and we never
+    // pass real fences anyway since this device's RGA3 IRQ-completion path
+    // has a confirmed kernel bug under async submission (see
+    // TROUBLESHOOTING.md) -- staying fully synchronous everywhere.
+    IM_STATUS st = improcess(src_rga, dst, empty, srect, drect, empty_rect, 0);
     if (st != IM_STATUS_SUCCESS) {
         fprintf(stderr, "PipCompositor: improcess failed (%d) fd=%d %ux%u -> rect(%d,%d,%d,%d)\n",
                 st, src.fd, src.w, src.h, drect.x, drect.y, drect.width, drect.height);
