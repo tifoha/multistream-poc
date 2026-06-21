@@ -1,3 +1,21 @@
+// *** DO NOT RUN ON THIS HARDWARE — CONFIRMED KERNEL BUG, NOT A CODE BUG ***
+//
+// Running this crashed the device. A separate SSH session captured the
+// live wall/syslog broadcast at the moment of the crash:
+//
+//   kernel: BUG: spinlock recursion on CPU#0, irq/36-rga3_cor/233
+//   kernel: lock: 0xffffff810639f288, .magic: dead4ead,
+//           .owner: irq/36-rga3_cor/233, .owner_cpu: 0
+//
+// That's a spinlock recursion inside the RGA3 core's IRQ-completion
+// handler (rga3_cor) — exactly the code path IM_ASYNC exercises (job
+// completion delivered via hardware interrupt) that the synchronous
+// improcess() call never touches. This is a kernel-driver defect on this
+// device's current kernel/RGA3 driver, not something fixable from here.
+// See ../TROUBLESHOOTING.md ("Second incident") on the PIP branch for
+// full details. Do not resume this branch until that driver bug is
+// fixed upstream, or some way to avoid the IRQ-completion path is found.
+
 #include "pip_compositor.h"
 
 #include <cstdio>
