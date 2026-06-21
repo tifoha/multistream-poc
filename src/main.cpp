@@ -35,6 +35,8 @@ extern "C" {
 #include "drm.h"
 }
 
+#include "pip_compositor.h"
+
 #define MAX_FRAMES 24
 
 static std::atomic<bool> g_running{true};
@@ -47,9 +49,6 @@ static void sig_handler(int) {
 static int drm_fd = 0;
 static struct modeset_output *output_list = nullptr;
 static int video_zpos = 1;
-
-static pthread_mutex_t g_video_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_video_cond  = PTHREAD_COND_INITIALIZER;
 
 static uint64_t now_ms() {
     struct timespec ts;
@@ -84,23 +83,31 @@ public:
         if (pipeline_) { gst_object_unref(pipeline_); pipeline_ = nullptr; }
     }
 
-    void set_active(bool active) {
-        active_.store(active);
-        if (active) {
-            std::lock_guard<std::mutex> lock(init_mtx_);
-            // Plane geometry (SRC_W/H, CRTC_X/Y/W/H) is sticky across FB_ID
-            // changes — it must be re-asserted on every activation, not just
-            // the first, otherwise the plane keeps reading whatever source
-            // rectangle the previously-active (possibly different-resolution)
-            // stream last committed, producing a cropped/scaled-wrong image.
-            if (frm_width_ > 0) {
-                commit_modeset_locked();
-            }
-        }
-    }
+    // Plane geometry no longer lives here — the PipCompositor's output is
+    // always full-screen, so DRM plane geometry is set once at startup and
+    // never touched again. Switching is now purely "which stream's buffer
+    // does the compositor treat as main" — no DRM work at all.
+    void set_active(bool active) { active_.store(active); }
     bool is_active() const { return active_.load(); }
     uint32_t latest_fb_id() const { return latest_fb_id_.load(); }
     int index() const { return index_; }
+
+    void set_pip_quadrant(int q) { pip_quadrant_ = q; }
+    int pip_quadrant() const { return pip_quadrant_; }
+
+    // Snapshot of the latest decoded buffer as a raw NV12 dma-buf, for the
+    // compositor to import as its own GL texture. Returns false if nothing
+    // has been decoded yet.
+    bool get_latest_nv12(PipCompositor::NV12Source &out) const {
+        int fd = latest_prime_fd_.load();
+        if (fd < 0) return false;
+        out.fd = fd;
+        out.w = frm_width_;
+        out.h = frm_height_;
+        out.hor_stride = hor_stride_;
+        out.ver_stride = ver_stride_;
+        return true;
+    }
 
 private:
     // ── MPP setup ────────────────────────────────────────────────────────
@@ -304,15 +311,11 @@ private:
                     }
                     if (idx >= 0) {
                         latest_fb_id_.store(frame_to_drm_[idx].fb_id);
+                        latest_prime_fd_.store(frame_to_drm_[idx].prime_fd);
                         latest_pts_.store((uint64_t)mpp_frame_get_pts(frame));
                         if (++decoded_count_ % 30 == 0)
-                            printf("[stream %d] decoded %llu frames so far (active=%d)\n",
-                                   index_, (unsigned long long)decoded_count_, active_.load());
-                        if (active_.load()) {
-                            pthread_mutex_lock(&g_video_mutex);
-                            pthread_cond_signal(&g_video_cond);
-                            pthread_mutex_unlock(&g_video_mutex);
-                        }
+                            printf("[stream %d] decoded %llu frames so far (active=%d, pip_quadrant=%d)\n",
+                                   index_, (unsigned long long)decoded_count_, active_.load(), pip_quadrant_);
                     }
                 }
             }
@@ -359,6 +362,7 @@ private:
             memset(&dph, 0, sizeof(dph));
             dph.handle = dmcd.handle;
             dph.fd = -1;
+            dph.flags = DRM_RDWR; // read-only fd makes EGL's dma-buf import fail (EGL_BAD_ALLOC)
             do { ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &dph); }
             while (ret == -1 && (errno == EINTR || errno == EAGAIN));
             assert(!ret);
@@ -386,24 +390,6 @@ private:
 
         ret = mpi_->control(ctx_, MPP_DEC_SET_EXT_BUF_GROUP, frm_grp_);
         ret = mpi_->control(ctx_, MPP_DEC_SET_INFO_CHANGE_READY, NULL);
-
-        modeset_committed_ = false;
-        if (active_.load()) {
-            commit_modeset_locked();
-        }
-    }
-
-    // Caller must hold init_mtx_.
-    void commit_modeset_locked() {
-        int ret = modeset_perform_modeset(drm_fd, output_list, output_list->video_request,
-                                           &output_list->video_plane, frame_to_drm_[0].fb_id,
-                                           frm_width_, frm_height_, video_zpos);
-        if (ret < 0) {
-            fprintf(stderr, "[stream %d] modeset_perform_modeset failed\n", index_);
-        } else {
-            modeset_committed_ = true;
-            printf("[stream %d] modeset committed (now visible)\n", index_);
-        }
     }
 
     void free_drm_buffers() {
@@ -445,11 +431,12 @@ private:
 
     uint32_t frm_width_ = 0, frm_height_ = 0, hor_stride_ = 0, ver_stride_ = 0;
     std::mutex init_mtx_;
-    bool modeset_committed_ = false;
 
     std::atomic<bool> active_{false};
     std::atomic<uint32_t> latest_fb_id_{0};
+    std::atomic<int> latest_prime_fd_{-1};
     std::atomic<uint64_t> latest_pts_{0};
+    int pip_quadrant_ = -1; // -1 = no PIP slot, hidden entirely when inactive
 
     std::atomic<bool> running_{false};
     std::thread decode_thread_;
@@ -460,7 +447,7 @@ static std::vector<std::unique_ptr<StreamPipeline>> g_streams;
 static std::atomic<int> g_active_index{0};
 
 // Switch-latency measurement: time from switch_to() being called to the
-// display thread actually committing the new stream's first FB_ID.
+// compositor's next tick that shows the new stream as main.
 static std::atomic<uint64_t> g_switch_request_ms{0};
 static std::atomic<int> g_switch_target{-1};
 
@@ -484,39 +471,93 @@ static void switch_to_next() {
     switch_to((g_active_index.load() + 1) % n);
 }
 
-// ── Display thread — single shared plane, commits whatever the active
-//    stream's latest fb_id is, whenever signaled. ─────────────────────────
+// ── Compositor output buffer pool — the single shared plane's FB_ID always
+//    points at one of these two full-screen NV12 buffers. Allocated once at
+//    startup, never resized (the screen's own resolution never changes).
+static PipCompositor g_compositor;
+static struct { int prime_fd = -1; uint32_t fb_id = 0; uint32_t handle = 0; } g_out_buf[2];
+static uint32_t g_out_w = 0, g_out_h = 0, g_out_hs = 0;
+
+static bool alloc_output_buffer(int idx) {
+    struct drm_mode_create_dumb dmcd;
+    memset(&dmcd, 0, sizeof(dmcd));
+    dmcd.bpp = 8;
+    dmcd.width = g_out_w;
+    dmcd.height = g_out_h * 2; // Y + UV planes, same convention as StreamPipeline
+    int ret;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dmcd); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_output_buffer: CREATE_DUMB failed\n"); return false; }
+    g_out_buf[idx].handle = dmcd.handle;
+    g_out_hs = dmcd.pitch;
+
+    struct drm_prime_handle dph;
+    memset(&dph, 0, sizeof(dph));
+    dph.handle = dmcd.handle;
+    dph.fd = -1;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &dph); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_output_buffer: PRIME_HANDLE_TO_FD failed\n"); return false; }
+    g_out_buf[idx].prime_fd = dph.fd;
+
+    uint32_t handles[4] = {0}, pitches[4] = {0}, offsets[4] = {0};
+    handles[0] = dmcd.handle;
+    pitches[0] = dmcd.pitch;
+    handles[1] = dmcd.handle;
+    offsets[1] = dmcd.pitch * g_out_h;
+    pitches[1] = dmcd.pitch;
+    ret = drmModeAddFB2(drm_fd, g_out_w, g_out_h, DRM_FORMAT_NV12,
+                         handles, pitches, offsets, &g_out_buf[idx].fb_id, 0);
+    if (ret) { fprintf(stderr, "alloc_output_buffer: drmModeAddFB2 failed\n"); return false; }
+    return true;
+}
+
+// ── Display/composite thread — runs on a fixed tick (not signaled by any
+//    one stream's decode thread, since main+PIPs can be different streams
+//    with different frame rates). Every tick: compose main(active) + all
+//    configured-and-currently-inactive PIPs into one buffer, commit it. ──
 static void *display_thread(void *) {
-    uint32_t last_shown_fb_id = 0;
+    int out_idx = 0;
+    const uint64_t tick_ms = 16; // ~60Hz — PIP compositing is cheap to poll for
     while (g_running.load()) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += 0; ts.tv_nsec += 200 * 1000 * 1000; // 200ms timeout
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-
-        pthread_mutex_lock(&g_video_mutex);
-        pthread_cond_timedwait(&g_video_cond, &g_video_mutex, &ts);
-        pthread_mutex_unlock(&g_video_mutex);
-
+        usleep(tick_ms * 1000);
         if (!g_running.load()) break;
 
-        StreamPipeline *active = g_streams[g_active_index.load()].get();
-        uint32_t fb_id = active->latest_fb_id();
-        if (fb_id == 0 || fb_id == last_shown_fb_id) continue;
-        last_shown_fb_id = fb_id;
+        int active_idx = g_active_index.load();
+        StreamPipeline *active = g_streams[active_idx].get();
+        PipCompositor::NV12Source main_src;
+        if (!active->get_latest_nv12(main_src)) continue; // active hasn't decoded yet
+
+        PipCompositor::PipSource pip_list[4];
+        int pip_count = 0;
+        for (auto &s : g_streams) {
+            if (s->index() == active_idx) continue;
+            int q = s->pip_quadrant();
+            if (q < 0) continue;
+            PipCompositor::NV12Source src;
+            if (!s->get_latest_nv12(src)) continue;
+            pip_list[pip_count++] = { src, q };
+        }
+
+        out_idx = (out_idx + 1) % 2;
+        if (!g_compositor.process(main_src, pip_list, pip_count,
+                                   g_out_buf[out_idx].prime_fd, g_out_hs, g_out_h)) {
+            continue;
+        }
 
         drmModeAtomicFree(output_list->video_request);
         output_list->video_request = drmModeAtomicAlloc();
-        int ret = set_drm_object_property(output_list->video_request, &output_list->video_plane, "FB_ID", fb_id);
+        int ret = set_drm_object_property(output_list->video_request, &output_list->video_plane,
+                                           "FB_ID", g_out_buf[out_idx].fb_id);
         if (ret <= 0) { fprintf(stderr, "set FB_ID failed\n"); continue; }
         drmModeAtomicCommit(drm_fd, output_list->video_request, DRM_MODE_ATOMIC_NONBLOCK, NULL);
 
         int target = g_switch_target.load();
-        if (target == g_active_index.load() && target == active->index()) {
+        if (target == active_idx) {
             uint64_t req_ms = g_switch_request_ms.load();
             if (req_ms != 0) {
                 uint64_t latency = now_ms() - req_ms;
-                printf(">>> switch latency: %llu ms (key press -> FB_ID committed)\n",
+                printf(">>> switch latency: %llu ms (key press -> compositor showed new main)\n",
                        (unsigned long long)latency);
                 g_switch_target.store(-1);
                 g_switch_request_ms.store(0);
@@ -548,31 +589,36 @@ static void stdin_thread() {
 
 // Parses "port[:codec]" — codec defaults to h265 if omitted (matches the
 // original 2-positional-arg behavior when codec is left off entirely).
-static bool parse_stream_arg(const char *arg, int &port, MppCodingType &codec) {
-    const char *colon = strchr(arg, ':');
-    if (colon) {
-        char port_buf[16];
-        size_t len = colon - arg;
-        if (len == 0 || len >= sizeof(port_buf)) return false;
-        memcpy(port_buf, arg, len);
-        port_buf[len] = '\0';
-        port = atoi(port_buf);
-        codec = (!strcmp(colon + 1, "h264")) ? MPP_VIDEO_CodingAVC : MPP_VIDEO_CodingHEVC;
-    } else {
-        port = atoi(arg);
-        codec = MPP_VIDEO_CodingHEVC;
+// Parses "port[:codec[:quadrant]]" — codec defaults to h265 if omitted,
+// quadrant defaults to -1 (no PIP slot: fully hidden when inactive, like
+// before PIP existed). quadrant: 0=top-left,1=top-right,2=bottom-left,3=bottom-right.
+static bool parse_stream_arg(const char *arg, int &port, MppCodingType &codec, int &quadrant) {
+    char buf[64];
+    if (strlen(arg) >= sizeof(buf)) return false;
+    strcpy(buf, arg);
+
+    char *p1 = strchr(buf, ':');
+    char *codec_str = nullptr, *quad_str = nullptr;
+    if (p1) {
+        *p1 = '\0';
+        codec_str = p1 + 1;
+        char *p2 = strchr(codec_str, ':');
+        if (p2) { *p2 = '\0'; quad_str = p2 + 1; }
     }
+    port = atoi(buf);
+    codec = (codec_str && !strcmp(codec_str, "h264")) ? MPP_VIDEO_CodingAVC : MPP_VIDEO_CodingHEVC;
+    quadrant = quad_str ? atoi(quad_str) : -1;
     return port > 0;
 }
 
 int main(int argc, char **argv) {
-    struct StreamArg { int port; MppCodingType codec; };
+    struct StreamArg { int port; MppCodingType codec; int quadrant; };
     std::vector<StreamArg> stream_args;
 
     if (argc <= 1) {
         // Backward-compatible default: 2 streams, h264, ports 5600/5601.
-        stream_args.push_back({5600, MPP_VIDEO_CodingAVC});
-        stream_args.push_back({5601, MPP_VIDEO_CodingAVC});
+        stream_args.push_back({5600, MPP_VIDEO_CodingAVC, -1});
+        stream_args.push_back({5601, MPP_VIDEO_CodingAVC, -1});
     } else if (argc == 4 && atoi(argv[1]) > 0 && atoi(argv[2]) > 0 &&
                !strchr(argv[1], ':') && !strchr(argv[2], ':')) {
         // Historical "<port1> <port2> <codec>" form, same codec for both
@@ -580,14 +626,14 @@ int main(int argc, char **argv) {
         // The no-colon check matters: 3 "port:codec" args also makes argc==4,
         // and must NOT be misread as this legacy form.
         MppCodingType c = !strcmp(argv[3], "h264") ? MPP_VIDEO_CodingAVC : MPP_VIDEO_CodingHEVC;
-        stream_args.push_back({atoi(argv[1]), c});
-        stream_args.push_back({atoi(argv[2]), c});
+        stream_args.push_back({atoi(argv[1]), c, -1});
+        stream_args.push_back({atoi(argv[2]), c, -1});
     } else {
-        // New form: one "port[:codec]" per argument, any number of streams.
+        // New form: one "port[:codec[:quadrant]]" per argument, any number of streams.
         for (int i = 1; i < argc; i++) {
             StreamArg sa;
-            if (!parse_stream_arg(argv[i], sa.port, sa.codec)) {
-                fprintf(stderr, "bad stream arg '%s' (expected port or port:codec)\n", argv[i]);
+            if (!parse_stream_arg(argv[i], sa.port, sa.codec, sa.quadrant)) {
+                fprintf(stderr, "bad stream arg '%s' (expected port[:codec[:quadrant]])\n", argv[i]);
                 return 1;
             }
             stream_args.push_back(sa);
@@ -608,14 +654,44 @@ int main(int argc, char **argv) {
     }
 
     printf("=== multistream_poc ===\n");
+    static const char *kQuadName[4] = {"top-left", "top-right", "bottom-left", "bottom-right"};
     for (size_t i = 0; i < stream_args.size(); i++) {
-        printf("stream %zu: udp:%d   codec: %s\n", i, stream_args[i].port,
-               stream_args[i].codec == MPP_VIDEO_CodingAVC ? "h264" : "h265");
+        if (stream_args[i].quadrant >= 0 && stream_args[i].quadrant <= 3) {
+            printf("stream %zu: udp:%d   codec: %s   PIP: %s (when inactive)\n", i, stream_args[i].port,
+                   stream_args[i].codec == MPP_VIDEO_CodingAVC ? "h264" : "h265",
+                   kQuadName[stream_args[i].quadrant]);
+        } else {
+            printf("stream %zu: udp:%d   codec: %s   PIP: none (hidden when inactive)\n", i, stream_args[i].port,
+                   stream_args[i].codec == MPP_VIDEO_CodingAVC ? "h264" : "h265");
+        }
     }
     printf("keys: 's'/space = switch to next stream, '1'-'9' = select directly, 'q' = quit\n\n");
 
+    // Output canvas is the display's own fixed mode — never changes again,
+    // so the plane's real modeset happens exactly once, right here.
+    g_out_w = output_list->mode.hdisplay;
+    g_out_h = output_list->mode.vdisplay;
+    if (!alloc_output_buffer(0) || !alloc_output_buffer(1)) {
+        fprintf(stderr, "failed to allocate compositor output buffers\n");
+        return -1;
+    }
+    if (!g_compositor.init(g_out_w, g_out_h)) {
+        fprintf(stderr, "PipCompositor init failed\n");
+        return -1;
+    }
+    ret = modeset_perform_modeset(drm_fd, output_list, output_list->video_request,
+                                   &output_list->video_plane, g_out_buf[0].fb_id,
+                                   g_out_w, g_out_h, video_zpos);
+    if (ret < 0) {
+        fprintf(stderr, "initial modeset_perform_modeset failed\n");
+        return -1;
+    }
+    printf("video plane modeset done (%ux%u) — this is now the only modeset for the whole run\n", g_out_w, g_out_h);
+
     for (size_t i = 0; i < stream_args.size(); i++) {
-        g_streams.push_back(std::make_unique<StreamPipeline>((int)i, stream_args[i].port, stream_args[i].codec));
+        auto sp = std::make_unique<StreamPipeline>((int)i, stream_args[i].port, stream_args[i].codec);
+        sp->set_pip_quadrant(stream_args[i].quadrant);
+        g_streams.push_back(std::move(sp));
     }
     g_streams[0]->set_active(true); // stream 0 starts active
 
@@ -628,14 +704,20 @@ int main(int argc, char **argv) {
 
     while (g_running.load()) usleep(50 * 1000);
 
-    pthread_mutex_lock(&g_video_mutex);
-    pthread_cond_signal(&g_video_cond);
-    pthread_mutex_unlock(&g_video_mutex);
     pthread_join(tid_display, NULL);
     if (input_thread.joinable()) input_thread.join();
 
     for (auto &s : g_streams) s->stop();
     g_streams.clear();
+
+    for (int i = 0; i < 2; i++) {
+        if (g_out_buf[i].fb_id) drmModeRmFB(drm_fd, g_out_buf[i].fb_id);
+        if (g_out_buf[i].prime_fd >= 0) close(g_out_buf[i].prime_fd);
+        if (g_out_buf[i].handle) {
+            struct drm_mode_destroy_dumb dmd = { .handle = g_out_buf[i].handle };
+            ioctl(drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dmd);
+        }
+    }
 
     close(drm_fd);
     return 0;
