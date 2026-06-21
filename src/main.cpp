@@ -31,6 +31,9 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
+#include <cairo.h>
+#include <rga/im2d.h>
+#include <rga/rga.h>
 
 extern "C" {
 #include "drm.h"
@@ -96,12 +99,17 @@ public:
     void set_pip_quadrant(int q) { pip_quadrant_ = q; }
     int pip_quadrant() const { return pip_quadrant_; }
 
-    // Snapshot of the latest decoded buffer as a raw NV12 dma-buf, for the
-    // compositor to import as its own GL texture. Returns false if nothing
-    // has been decoded yet.
+    // Snapshot of the latest decoded buffer as a raw NV12 dma-buf. Returns
+    // false if nothing has ever been decoded, OR if the last decoded frame
+    // is older than kStaleMs — without this check, a stream whose camera
+    // died (or wfb_rx stopped forwarding) would just keep re-displaying its
+    // last good frame forever, which looks like a frozen-but-otherwise-fine
+    // picture instead of an obviously dead stream.
+    static constexpr uint64_t kStaleMs = 1500;
     bool get_latest_nv12(PipCompositor::NV12Source &out) const {
         int fd = latest_prime_fd_.load();
         if (fd < 0) return false;
+        if (now_ms() - latest_update_ms_.load() > kStaleMs) return false;
         out.fd = fd;
         out.w = frm_width_;
         out.h = frm_height_;
@@ -314,6 +322,7 @@ private:
                         latest_fb_id_.store(frame_to_drm_[idx].fb_id);
                         latest_prime_fd_.store(frame_to_drm_[idx].prime_fd);
                         latest_pts_.store((uint64_t)mpp_frame_get_pts(frame));
+                        latest_update_ms_.store(now_ms());
                         if (++decoded_count_ % 30 == 0)
                             printf("[stream %d] decoded %llu frames so far (active=%d, pip_quadrant=%d)\n",
                                    index_, (unsigned long long)decoded_count_, active_.load(), pip_quadrant_);
@@ -437,6 +446,7 @@ private:
     std::atomic<uint32_t> latest_fb_id_{0};
     std::atomic<int> latest_prime_fd_{-1};
     std::atomic<uint64_t> latest_pts_{0};
+    std::atomic<uint64_t> latest_update_ms_{0};
     int pip_quadrant_ = -1; // -1 = no PIP slot, hidden entirely when inactive
 
     std::atomic<bool> running_{false};
@@ -478,6 +488,8 @@ static void switch_to_next() {
 static PipCompositor g_compositor;
 static struct { int prime_fd = -1; uint32_t fb_id = 0; uint32_t handle = 0; } g_out_buf[2];
 static uint32_t g_out_w = 0, g_out_h = 0, g_out_hs = 0;
+static PipCompositor::NV12Source g_no_signal_src;
+static bool g_no_signal_ready = false;
 
 static bool alloc_output_buffer(int idx) {
     struct drm_mode_create_dumb dmcd;
@@ -560,6 +572,100 @@ static bool alloc_black_buffer(PipCompositor::NV12Source &out) {
     return true;
 }
 
+// "NO SIGNAL" placeholder, shown instead of a stream's last decoded frame
+// once it goes stale (see StreamPipeline::kStaleMs) — otherwise a dead
+// camera/wfb_rx just leaves its last good frame frozen on screen forever,
+// which looks like a working-but-frozen picture, not an obviously dead
+// stream. Rendered once at startup with Cairo (full-screen ARGB8888, text
+// centered), then RGA-converted to NV12 once — reused as a plain NV12
+// source on every tick after that, same as any decoded stream's buffer.
+static bool alloc_no_signal_buffer(PipCompositor::NV12Source &out) {
+    // --- ARGB8888 scratch buffer: draw into it with Cairo -------------------
+    struct drm_mode_create_dumb argb_dmcd;
+    memset(&argb_dmcd, 0, sizeof(argb_dmcd));
+    argb_dmcd.bpp = 32;
+    argb_dmcd.width = g_out_w;
+    argb_dmcd.height = g_out_h;
+    int ret;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &argb_dmcd); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_no_signal_buffer: CREATE_DUMB (argb) failed\n"); return false; }
+
+    struct drm_mode_map_dumb argb_dmmd;
+    memset(&argb_dmmd, 0, sizeof(argb_dmmd));
+    argb_dmmd.handle = argb_dmcd.handle;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &argb_dmmd); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_no_signal_buffer: MAP_DUMB (argb) failed\n"); return false; }
+    void *argb_map = mmap(nullptr, argb_dmcd.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, argb_dmmd.offset);
+    if (argb_map == MAP_FAILED) { fprintf(stderr, "alloc_no_signal_buffer: mmap (argb) failed\n"); return false; }
+
+    cairo_surface_t *surf = cairo_image_surface_create_for_data(
+        (unsigned char *)argb_map, CAIRO_FORMAT_ARGB32, (int)g_out_w, (int)g_out_h, (int)argb_dmcd.pitch);
+    cairo_t *cr = cairo_create(surf);
+    cairo_set_source_rgb(cr, 0.05, 0.05, 0.05); // near-black background
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 0.8, 0.8, 0.8);
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, (double)g_out_h / 12.0);
+    cairo_text_extents_t ext;
+    const char *text = "NO SIGNAL";
+    cairo_text_extents(cr, text, &ext);
+    cairo_move_to(cr, ((double)g_out_w - ext.width) / 2.0 - ext.x_bearing,
+                       ((double)g_out_h - ext.height) / 2.0 - ext.y_bearing);
+    cairo_show_text(cr, text);
+    cairo_surface_flush(surf);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    munmap(argb_map, argb_dmcd.size);
+
+    struct drm_prime_handle argb_dph;
+    memset(&argb_dph, 0, sizeof(argb_dph));
+    argb_dph.handle = argb_dmcd.handle;
+    argb_dph.fd = -1;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &argb_dph); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_no_signal_buffer: PRIME_HANDLE_TO_FD (argb) failed\n"); return false; }
+
+    // --- NV12 destination: RGA color-convert the ARGB into it, once --------
+    struct drm_mode_create_dumb nv12_dmcd;
+    memset(&nv12_dmcd, 0, sizeof(nv12_dmcd));
+    nv12_dmcd.bpp = 8;
+    nv12_dmcd.width = g_out_w;
+    nv12_dmcd.height = g_out_h * 2;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &nv12_dmcd); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_no_signal_buffer: CREATE_DUMB (nv12) failed\n"); return false; }
+
+    struct drm_prime_handle nv12_dph;
+    memset(&nv12_dph, 0, sizeof(nv12_dph));
+    nv12_dph.handle = nv12_dmcd.handle;
+    nv12_dph.fd = -1;
+    nv12_dph.flags = DRM_RDWR;
+    do { ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &nv12_dph); }
+    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    if (ret) { fprintf(stderr, "alloc_no_signal_buffer: PRIME_HANDLE_TO_FD (nv12) failed\n"); return false; }
+
+    rga_buffer_t src_rga = wrapbuffer_fd_t(argb_dph.fd, (int)g_out_w, (int)g_out_h,
+                                           (int)argb_dmcd.pitch / 4, (int)g_out_h, RK_FORMAT_BGRA_8888);
+    rga_buffer_t dst_rga = wrapbuffer_fd_t(nv12_dph.fd, (int)g_out_w, (int)g_out_h,
+                                           (int)nv12_dmcd.pitch, (int)g_out_h, RK_FORMAT_YCbCr_420_SP);
+    if (imcvtcolor(src_rga, dst_rga, RK_FORMAT_BGRA_8888, RK_FORMAT_YCbCr_420_SP) != IM_STATUS_SUCCESS) {
+        fprintf(stderr, "alloc_no_signal_buffer: RGA ARGB->NV12 conversion failed\n");
+        return false;
+    }
+
+    // ARGB scratch buffer no longer needed — only the converted NV12 one survives.
+    close(argb_dph.fd);
+    struct drm_mode_destroy_dumb argb_dmd = { .handle = argb_dmcd.handle };
+    ioctl(drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &argb_dmd);
+
+    out.fd = nv12_dph.fd;
+    out.w = g_out_w; out.h = g_out_h;
+    out.hor_stride = nv12_dmcd.pitch; out.ver_stride = g_out_h;
+    return true;
+}
+
 // ── Display/composite thread — runs on a fixed tick (not signaled by any
 //    one stream's decode thread, since main+PIPs can be different streams
 //    with different frame rates). Every tick: compose main(active) + all
@@ -574,7 +680,17 @@ static void *display_thread(void *) {
         int active_idx = g_active_index.load();
         StreamPipeline *active = g_streams[active_idx].get();
         PipCompositor::NV12Source main_src;
-        if (!active->get_latest_nv12(main_src)) continue; // active hasn't decoded yet
+        // Active stream never decoded anything, or hasn't produced a new
+        // frame in a while (camera/wfb_rx died) — show "NO SIGNAL" instead
+        // of silently leaving its last good frame frozen on screen forever.
+        // Falls back to the old "skip this tick" behavior if the
+        // placeholder itself failed to allocate at startup (seen on some
+        // RGA builds, e.g. a librga-dev/librga2 version mismatch) -- a
+        // cosmetic feature failing init shouldn't take down switching.
+        if (!active->get_latest_nv12(main_src)) {
+            if (!g_no_signal_ready) continue;
+            main_src = g_no_signal_src;
+        }
 
         PipCompositor::PipSource pip_list[4];
         int pip_count = 0;
@@ -583,7 +699,14 @@ static void *display_thread(void *) {
             int q = s->pip_quadrant();
             if (q < 0) continue;
             PipCompositor::NV12Source src;
-            if (!s->get_latest_nv12(src)) continue;
+            // Same "NO SIGNAL" treatment as main for a dead/never-decoded
+            // PIP slot — otherwise it'd just show whatever the black-clear
+            // pass left there, indistinguishable from "briefly between
+            // frames" instead of "this stream is gone".
+            if (!s->get_latest_nv12(src)) {
+                if (!g_no_signal_ready) continue;
+                src = g_no_signal_src;
+            }
             pip_list[pip_count++] = { src, q };
         }
 
@@ -727,6 +850,15 @@ int main(int argc, char **argv) {
     if (!alloc_black_buffer(black_src)) {
         fprintf(stderr, "failed to allocate black clear buffer\n");
         return -1;
+    }
+    // Non-fatal: this is a cosmetic feature (see TROUBLESHOOTING.md / the
+    // librga-dev vs librga2 version-skew note) -- a dead/never-decoded
+    // stream just falls back to skipping that tick instead of showing
+    // "NO SIGNAL" if this fails to allocate on some RGA build.
+    g_no_signal_ready = alloc_no_signal_buffer(g_no_signal_src);
+    if (!g_no_signal_ready) {
+        fprintf(stderr, "warning: NO SIGNAL placeholder unavailable on this RGA build, "
+                         "falling back to old behavior for dead streams\n");
     }
     if (!g_compositor.init(g_out_w, g_out_h, black_src)) {
         fprintf(stderr, "PipCompositor init failed\n");
